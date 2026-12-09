@@ -44,6 +44,11 @@ int main(int argc,char**argv){try{
  });
  for(auto& t:producers)t.join();scheduler.close();scheduler.join();
  auto wall=std::chrono::duration<double>(Clock::now()-start).count();getrusage(RUSAGE_SELF,&after);
+ #ifdef __APPLE__
+ long peakRssBytes=after.ru_maxrss; // macOS ru_maxrss is bytes
+ #else
+ long peakRssBytes=after.ru_maxrss*1024; // Linux ru_maxrss is KiB
+ #endif
  auto results=scheduler.results();int completed=0,cancelled=0,rejected=0,mismatches=0;
  std::vector<uint64_t> waits;waits.reserve(n);uint64_t checksum=0,expected=0;
  for(int i=0;i<n;++i){
@@ -60,7 +65,7 @@ int main(int argc,char**argv){try{
   <<",\"longWork\":"<<longWork<<",\"cancelMod\":"<<cancelMod<<",\"seed\":"<<seed
   <<",\"wallSeconds\":"<<wall<<",\"cpuSeconds\":"<<(cpuSeconds(after)-cpuSeconds(before))
   <<",\"tasksPerSecond\":"<<(completed/wall)<<",\"p99ReadyToClaimUs\":"<<p99
-  <<",\"peakRssBytes\":"<<after.ru_maxrss<<",\"completed\":"<<completed<<",\"cancelled\":"<<cancelled
+  <<",\"peakRssBytes\":"<<peakRssBytes<<",\"completed\":"<<completed<<",\"cancelled\":"<<cancelled
   <<",\"rejected\":"<<rejected<<",\"mismatches\":"<<mismatches<<",\"steals\":"<<scheduler.stealCount()
   <<",\"checksum\":\""<<checksum<<"\",\"expectedChecksum\":\""<<expected<<"\",\"exactOnce\":"<<(exact?"true":"false")
   <<",\"completedByWorker\":[";

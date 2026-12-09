@@ -259,3 +259,8 @@ td { color: #4b5856; }
 @media(max-width:700px){.pipeline-controls{align-items:stretch;flex-direction:column}.pipeline-controls label{width:100%}.queue-snapshot{gap:5px;padding:8px}.queue-snapshot article{min-width:0;flex:1;padding:7px}.thread-lanes{grid-template-columns:82px 1fr}.atomic-step{font-size:8px}.queue-footer{align-items:flex-start}.reclaim-count{white-space:nowrap;padding-top:3px}}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:10px;border-bottom:1px solid #29363e}pre{white-space:pre-wrap;overflow-wrap:anywhere}section.panel p{line-height:1.7;overflow-wrap:anywhere}main{overflow-x:auto}
 .scheduler-subhead{margin-top:28px}.scheduler-detail{margin-top:18px}.scheduler-detail .table-wrap{max-height:280px;overflow:auto;margin-top:9px}.scheduler-detail td.mono{font-size:10px}
+.batch-regime-head{margin:22px 0 9px;font-size:13px;color:#3c6f65;font-weight:600}
+.batch-takeaway{margin:10px 0 4px;padding:11px 13px;border:1px solid #d2e7e1;border-radius:6px;background:#f1f8f4;color:#41564e;font-size:12px;line-height:1.7}
+.batch-takeaway b{color:#24806d}
+.retry-count{color:#9c493c;font-family:var(--mono)}
+.scheduler-view-batch table th,.scheduler-view-batch table td{font-size:11px;padding:9px 10px}

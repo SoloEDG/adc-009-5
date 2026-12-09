@@ -17,6 +17,33 @@ struct TaskSpec {
 };
 enum class TaskState { pending, blocked, ready, running, completed, cancelled, rejected };
 enum class SubmitResult { accepted, backpressure, dependencyPending, terminal, closed };
+// Whole-batch admission verdict. A batch is one atomic decision: either every
+// id is transitioned into the scheduler (ready/blocked, counted in the fixed
+// in-flight capacity) or the call mutates nothing and the caller may retry the
+// same logical batch later.
+enum class BatchStatus {
+ accepted,              // every member got an admission identity and is scheduled
+ backpressure,          // active + batch size > capacity; no member admitted
+ dependencyPending,     // a parent outside this batch is still unsubmitted
+ dependencyCancelled,   // a parent outside this batch was cancelled/rejected
+ conflict,              // a member is already admitted/terminal (duplicate use)
+ closed                 // scheduler shutdown won the race; nothing was admitted
+};
+struct BatchResult {
+ BatchStatus status=BatchStatus::closed;
+ size_t requested=0;    // ids in the call
+ size_t admitted=0;     // ids transitioned by this call (== requested iff accepted)
+ uint64_t admissionNs=0; // critical-section cost of the decision+commit
+ std::vector<SubmitResult> items; // per id, same order as the input ids
+};
+inline const char* batchStatusName(BatchStatus s){
+ switch(s){case BatchStatus::accepted:return "accepted";
+ case BatchStatus::backpressure:return "backpressure";
+ case BatchStatus::dependencyPending:return "dependencyPending";
+ case BatchStatus::dependencyCancelled:return "dependencyCancelled";
+ case BatchStatus::conflict:return "conflict";
+ case BatchStatus::closed:return "closed";}return "invalid";
+}
 struct TaskResult {
  TaskState state=TaskState::pending;
  uint64_t value=0;
@@ -49,6 +76,12 @@ class TaskScheduler {
  std::condition_variable cv;
  size_t active=0,readyPhysical=0,running=0,steals=0;
  bool started=false,closed=false;
+ // Generation markers for the batch currently being decided. All batch calls
+ // and state mutations take `mutex`, so one marker vector + token is enough;
+ // it lets the atomic check treat parents that are members of the same batch
+ // as admitted by this very call instead of seeing their still-pending state.
+ std::vector<uint64_t> batchMark;
+ uint64_t batchToken=0;
 
  void cancelTreeLocked(int root){
   std::deque<int> visit{root};
@@ -130,7 +163,7 @@ class TaskScheduler {
  }
 public:
  TaskScheduler(std::vector<TaskSpec> input,size_t workerCount,size_t capacity)
-  :specs(std::move(input)),limit(capacity),successors(specs.size()),entries(specs.size()),completedByWorker(workerCount){
+  :specs(std::move(input)),limit(capacity),successors(specs.size()),entries(specs.size()),completedByWorker(workerCount),batchMark(specs.size(),0){
   if(!workerCount||!capacity||capacity>1000000)throw std::invalid_argument("workers/capacity");
   for(size_t id=0;id<specs.size();++id){
    auto parents=specs[id].parents;
@@ -169,9 +202,96 @@ public:
   if(id<0||size_t(id)>=specs.size())throw std::out_of_range("task id");
   cancelTreeLocked(id);cv.notify_all();
  }
+ // Atomic whole-batch admission. The feasibility scan and the commit run in one
+ // critical section: concurrent producers and close() serialize on `mutex`, so
+ // a batch can never be reported rejected after some of its members were
+ // admitted (or completed). A non-accepted result performs no state change.
+ BatchResult submitBatch(const std::vector<int>& ids){
+  const auto tBegin=Clock::now();
+  std::lock_guard lock(mutex);
+  BatchResult out;out.requested=ids.size();out.items.resize(ids.size());
+  if(closed){
+   out.status=BatchStatus::closed;
+   std::fill(out.items.begin(),out.items.end(),SubmitResult::closed);
+   out.admissionNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-tBegin).count();
+   return out;
+  }
+  for(int id:ids)if(id<0||size_t(id)>=specs.size())throw std::out_of_range("task id");
+  if(ids.empty()){
+   out.status=BatchStatus::accepted;out.admitted=0;
+   out.admissionNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-tBegin).count();
+   return out;
+  }
+  // New generation: mark every member so in-batch dependency edges resolve.
+  uint64_t token=++batchToken;
+  for(int id:ids){
+   if(batchMark[size_t(id)]==token)throw std::invalid_argument("duplicate id in batch");
+   batchMark[size_t(id)]=token;
+  }
+  auto verdictFor=[&](int id)->SubmitResult{
+   const auto& e=entries[size_t(id)];
+   if(e.result.state!=TaskState::pending)return SubmitResult::terminal;
+   for(int parent:specs[size_t(id)].parents){
+    if(batchMark[size_t(parent)]==token)continue; // admitted with this batch
+    TaskState ps=entries[size_t(parent)].result.state;
+    if(ps==TaskState::pending)return SubmitResult::dependencyPending;
+    if(ps==TaskState::cancelled||ps==TaskState::rejected)return SubmitResult::terminal;
+   }
+   if(active+ids.size()>limit)return SubmitResult::backpressure;
+   return SubmitResult::accepted;
+  };
+  BatchStatus decision=BatchStatus::accepted;
+  bool sawBackpressure=false,sawDependencyPending=false,sawTerminal=false,sawCancelledParent=false;
+  for(size_t i=0;i<ids.size();++i){
+   SubmitResult v=verdictFor(ids[i]);
+   out.items[i]=v;
+   if(v==SubmitResult::accepted)continue;
+   if(v==SubmitResult::backpressure){sawBackpressure=true;continue;}
+   if(v==SubmitResult::dependencyPending){sawDependencyPending=true;continue;}
+   sawTerminal=true;
+   // A terminal verdict is a cancelled/rejected outside parent or a member
+   // already past pending; distinguish the dependency-cancelled case when
+   // the member itself is still pending.
+   if(entries[size_t(ids[i])].result.state==TaskState::pending){
+    for(int parent:specs[size_t(ids[i])].parents)
+     if(batchMark[size_t(parent)]!=token){
+      TaskState ps=entries[size_t(parent)].result.state;
+      if(ps==TaskState::cancelled||ps==TaskState::rejected)sawCancelledParent=true;
+     }
+   }
+  }
+  // Deterministic primary reason: non-retryable terminal/conflict first, then
+  // dependency wait, then capacity. Per-item verdicts retain the full detail.
+  if(sawTerminal)decision=sawCancelledParent?BatchStatus::dependencyCancelled:BatchStatus::conflict;
+  else if(sawDependencyPending)decision=BatchStatus::dependencyPending;
+  else if(sawBackpressure)decision=BatchStatus::backpressure;
+  if(decision!=BatchStatus::accepted){
+   // Whole-batch rejection: no entry was touched. Markers are generation
+   // tagged; a later retry uses a fresh token and never reads stale marks.
+   out.status=decision;out.admitted=0;
+   out.admissionNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-tBegin).count();
+   return out;
+  }
+  // Commit: every member obtains its admission identity together.
+  const auto now=Clock::now();
+  for(int id:ids){
+   auto& e=entries[size_t(id)];
+   ++active;
+   if(e.remaining==0){
+    e.result.state=TaskState::ready;e.readyAt=now;
+    ingress.push_back(id);++readyPhysical;
+   }else e.result.state=TaskState::blocked;
+  }
+  out.status=BatchStatus::accepted;out.admitted=ids.size();
+  std::fill(out.items.begin(),out.items.end(),SubmitResult::accepted);
+  cv.notify_all();
+  out.admissionNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-tBegin).count();
+  return out;
+ }
  void close(){
   std::lock_guard lock(mutex);
-  if(closed)return;closed=true;
+  if(closed)return;
+  closed=true;
   for(size_t i=0;i<entries.size();++i)if(entries[i].result.state==TaskState::pending){
    entries[i].result.state=TaskState::rejected;
    for(int child:successors[i])cancelTreeLocked(child);
@@ -180,8 +300,10 @@ public:
  }
  void join(){close();for(auto& t:workers)if(t.joinable())t.join();}
  std::vector<TaskResult> results()const{
-  std::lock_guard lock(mutex);std::vector<TaskResult> out;out.reserve(entries.size());
-  for(auto& e:entries)out.push_back(e.result);return out;
+  std::lock_guard lock(mutex);
+  std::vector<TaskResult> out;out.reserve(entries.size());
+  for(auto& e:entries)out.push_back(e.result);
+  return out;
  }
  std::vector<size_t> workerCounts()const{std::lock_guard lock(mutex);return completedByWorker;}
  size_t stealCount()const{std::lock_guard lock(mutex);return steals;}
